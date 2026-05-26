@@ -9,7 +9,7 @@ const path = require('path');
 const fs = require('fs');
 
 const PORT = process.env.PORT || 5005;
-const uploadsDir = path.join(__dirname, 'uploads');
+const uploadsDir = process.env.VERCEL ? path.join('/tmp', 'uploads') : path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
