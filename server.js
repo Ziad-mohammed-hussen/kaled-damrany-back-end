@@ -42,6 +42,64 @@ app.use((req, res, next) => {
   next();
 });
 
+// Database connection middleware for Serverless environment
+const connectDB = async (req, res, next) => {
+  if (mongoose.connection.readyState === 1) {
+    return next();
+  }
+
+  try {
+    const dbUri = process.env.MONGO_URI;
+    if (!dbUri && process.env.VERCEL) {
+      return res.status(500).json({
+        error: "MONGO_URI is not defined in the environment variables on Vercel. Please add it in your Vercel project settings."
+      });
+    }
+
+    const connectionString = dbUri || 'mongodb://127.0.0.1:27017/edu_db';
+
+    // If fully disconnected (readyState 0), trigger connect and wait
+    if (mongoose.connection.readyState === 0) {
+      console.log('Connecting to MongoDB via middleware...');
+      await mongoose.connect(connectionString, {
+        useNewUrlParser: true,
+        useUnifiedTopology: true,
+        serverSelectionTimeoutMS: 5000
+      });
+      console.log('MongoDB Connected successfully.');
+      next();
+    } else {
+      // If state is 2 (connecting), wait for connection to open
+      console.log('MongoDB is connecting, waiting for ready event...');
+      await new Promise((resolve, reject) => {
+        const handleOpen = () => {
+          cleanup();
+          resolve();
+        };
+        const handleError = (err) => {
+          cleanup();
+          reject(err);
+        };
+        const cleanup = () => {
+          mongoose.connection.removeListener('connected', handleOpen);
+          mongoose.connection.removeListener('error', handleError);
+        };
+        mongoose.connection.once('connected', handleOpen);
+        mongoose.connection.once('error', handleError);
+      });
+      next();
+    }
+  } catch (err) {
+    console.error('Database connection error in middleware:', err.message);
+    res.status(500).json({
+      error: `Failed to connect to the database: ${err.message}`
+    });
+  }
+};
+
+// Apply connectDB middleware to all routes starting with /api
+app.use('/api', connectDB);
+
 const JWT_SECRET = process.env.JWT_SECRET || 'supersecret123';
 
 // Email transporter
@@ -53,12 +111,14 @@ const transporter = nodemailer.createTransport({
   }
 });
 
-// Connect to MongoDB
-mongoose.connect(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/edu_db', {
+// Connect to MongoDB (Initial connection attempt)
+const dbUri = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/edu_db';
+mongoose.connect(dbUri, {
   useNewUrlParser: true,
-  useUnifiedTopology: true
+  useUnifiedTopology: true,
+  serverSelectionTimeoutMS: 5000
 }).then(() => console.log('MongoDB Connected'))
-  .catch(err => console.log(err));
+  .catch(err => console.error('MongoDB Initial Connection Error:', err.message));
 
 // Middleware for auth
 const authMiddleware = (req, res, next) => {
