@@ -148,11 +148,54 @@ console.log('✅ Cloudinary Config:', cloudinary.config().cloud_name);
 const storage = multer.memoryStorage();
 const upload = multer({ storage });
 
-function saveLocalUpload(file) {
+function getPublicBaseUrl(req) {
+  if (process.env.PUBLIC_URL) {
+    return process.env.PUBLIC_URL.replace(/\/$/, '');
+  }
+  if (req) {
+    return `${req.protocol}://${req.get('host')}`;
+  }
+  return `http://localhost:${PORT}`;
+}
+
+function saveLocalUpload(file, req) {
   const ext = path.extname(file.originalname) || '.jpg';
   const filename = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
   fs.writeFileSync(path.join(uploadsDir, filename), file.buffer);
-  return `http://localhost:${PORT}/uploads/${filename}`;
+  return `${getPublicBaseUrl(req)}/uploads/${filename}`;
+}
+
+function fixUploadUrl(url, req) {
+  if (!url || typeof url !== 'string') return '';
+  let trimmed = url.trim();
+  if (!trimmed) return '';
+
+  if (trimmed.startsWith('/uploads/')) {
+    return `${getPublicBaseUrl(req)}${trimmed}`;
+  }
+
+  if (trimmed.includes('/uploads/')) {
+    trimmed = trimmed.replace(/https?:\/\/localhost:\d+/i, getPublicBaseUrl(req));
+    const uploadPath = trimmed.substring(trimmed.indexOf('/uploads/'));
+    return `${getPublicBaseUrl(req)}${uploadPath}`;
+  }
+
+  return trimmed;
+}
+
+function formatEnrollmentRequest(doc, req) {
+  return {
+    id: String(doc._id),
+    courseId: doc.courseId,
+    courseTitle: doc.courseTitle,
+    studentId: doc.studentId,
+    studentName: doc.studentName,
+    message: (doc.message || '').trim(),
+    paymentImageUrl: fixUploadUrl(doc.paymentImageUrl, req),
+    status: doc.status,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt
+  };
 }
 
 function uploadToCloudinary(buffer) {
@@ -178,7 +221,7 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
   } catch (error) {
     console.warn('Cloudinary upload failed, using local storage:', error.message);
     try {
-      const localUrl = saveLocalUpload(req.file);
+      const localUrl = saveLocalUpload(req.file, req);
       return res.json({ secure_url: localUrl, url: localUrl });
     } catch (localErr) {
       console.error('Local upload error:', localErr);
@@ -189,23 +232,107 @@ app.post('/api/upload', upload.single('file'), async (req, res) => {
 
 // --- Course Progress and Lesson Completion Routes ---
 
-// Complete/Uncomplete a lesson
+// Complete/Uncomplete a lesson (+ score)
 app.post('/api/courses/:courseId/lessons/:lessonIndex/complete', async (req, res) => {
   try {
     const { userId, completed } = req.body;
     const { courseId, lessonIndex } = req.params;
+    const idx = parseInt(lessonIndex, 10);
 
     if (!userId) {
       return res.status(400).json({ error: 'userId is required' });
     }
 
+    const existing = await LessonProgress.findOne({ userId, courseId, lessonIndex: idx });
+
+    if (completed === false) {
+      const progress = await LessonProgress.findOneAndUpdate(
+        { userId, courseId, lessonIndex: idx },
+        { completed: false },
+        { upsert: true, new: true }
+      );
+      return res.json({ success: true, progress, pointsAwarded: 0 });
+    }
+
+    if (existing?.completed && (existing.pointsAwarded || 0) > 0) {
+      return res.json({
+        success: true,
+        progress: existing,
+        pointsAwarded: 0,
+        alreadyCompleted: true
+      });
+    }
+
+    let pointsAwarded = 0;
+    const course = await Course.findById(courseId);
+    const enrolledIds = (course?.students || []).map(String);
+
+    const priorCompletions = await LessonProgress.countDocuments({
+      courseId,
+      lessonIndex: idx,
+      completed: true,
+      pointsAwarded: { $gt: 0 },
+      userId: { $ne: userId },
+      ...(enrolledIds.length ? { userId: { $in: enrolledIds } } : {})
+    });
+
+    pointsAwarded = priorCompletions === 0 ? 20 : 5;
+
+    await User.findByIdAndUpdate(userId, { $inc: { score: pointsAwarded } });
+
     const progress = await LessonProgress.findOneAndUpdate(
-      { userId, courseId, lessonIndex: parseInt(lessonIndex) },
-      { completed: completed !== false },
+      { userId, courseId, lessonIndex: idx },
+      { completed: true, pointsAwarded },
       { upsert: true, new: true }
     );
 
-    res.json({ success: true, progress });
+    res.json({
+      success: true,
+      progress,
+      pointsAwarded,
+      isFirstViewer: pointsAwarded === 20
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Top 10 leaderboard (optional grade filter per academic year)
+app.get('/api/leaderboard', async (req, res) => {
+  try {
+    const { userId, grade } = req.query;
+    const filter = { role: { $ne: 'admin' } };
+    if (grade) filter.grade = grade;
+
+    const topStudents = await User.find(filter)
+      .sort({ score: -1, createdAt: 1 })
+      .limit(10)
+      .select('name score grade');
+
+    const top10 = topStudents.map((u, i) => ({
+      rank: i + 1,
+      userId: u._id.toString(),
+      name: u.name,
+      score: u.score || 0,
+      grade: u.grade || ''
+    }));
+
+    let myScore = 0;
+    let myRank = null;
+
+    if (userId) {
+      const me = await User.findById(userId).select('score name grade');
+      if (me) {
+        myScore = me.score || 0;
+        const rankFilter = { role: { $ne: 'admin' }, score: { $gt: myScore } };
+        const rankGrade = grade || me.grade;
+        if (rankGrade) rankFilter.grade = rankGrade;
+        const higherCount = await User.countDocuments(rankFilter);
+        myRank = higherCount + 1;
+      }
+    }
+
+    res.json({ top10, myScore, myRank });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -371,7 +498,10 @@ app.get('/api/settings/global', async (req, res) => {
   try {
     const db = mongoose.connection.db;
     const settings = await db.collection('settings').findOne({ _id: 'global' });
-    res.json(settings || { welcomeMessage: '' });
+    res.json(settings || {
+      welcomeMessage: '',
+      subscriptionInstructions: 'الدفع يتم يدوياً (فودافون كاش أو تحويل بنكي). بعد إتمام الدفع، يرجى كتابة اسمك وتفاصيل التحويل في الرسالة أدناه ورفع صورة إيصال الدفع ثم اضغط على "إرسال طلب اشتراك". سيقوم المدير بمراجعة طلبك وتفعيل الكورس لك فوراً.'
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -549,9 +679,13 @@ app.delete('/api/courses/:id', async (req, res) => {
 // --- Enrollment Requests ---
 app.post('/api/enrollments', async (req, res) => {
   try {
-    const reqData = new EnrollmentRequest(req.body);
+    const reqData = new EnrollmentRequest({
+      ...req.body,
+      message: (req.body.message || '').trim(),
+      paymentImageUrl: (req.body.paymentImageUrl || '').trim()
+    });
     await reqData.save();
-    res.json({ id: reqData._id, ...reqData._doc });
+    res.json(formatEnrollmentRequest(reqData, req));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -560,7 +694,7 @@ app.post('/api/enrollments', async (req, res) => {
 app.get('/api/enrollments', async (req, res) => {
   try {
     const reqs = await EnrollmentRequest.find().sort({ createdAt: -1 });
-    res.json(reqs.map(r => ({ id: r._id, ...r._doc })));
+    res.json(reqs.map(r => formatEnrollmentRequest(r, req)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -591,7 +725,7 @@ app.put('/api/courses/:id/enroll', async (req, res) => {
 app.get('/api/enrollments/status/:courseId/:userId', async (req, res) => {
   try {
     const reqData = await EnrollmentRequest.findOne({ courseId: req.params.courseId, studentId: req.params.userId });
-    res.json(reqData ? { id: reqData._id, ...reqData._doc } : null);
+    res.json(reqData ? formatEnrollmentRequest(reqData, req) : null);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

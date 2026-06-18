@@ -15,6 +15,7 @@ const userSchema = new mongoose.Schema({
   governorate: String,
   gender: String, // 'male', 'female'
   role: { type: String, default: 'student' },
+  score: { type: Number, default: 0 },
 }, { timestamps: true });
 
 const courseSchema = new mongoose.Schema({
@@ -43,6 +44,7 @@ const enrollmentRequestSchema = new mongoose.Schema({
   studentId: String,
   studentName: String,
   message: String,
+  paymentImageUrl: String,
   status: { type: String, default: 'pending' } // pending, approved, rejected
 }, { timestamps: true });
 
@@ -94,7 +96,8 @@ const lessonProgressSchema = new mongoose.Schema({
   userId: { type: String, required: true },
   courseId: { type: String, required: true },
   lessonIndex: { type: Number, required: true },
-  completed: { type: Boolean, default: true }
+  completed: { type: Boolean, default: true },
+  pointsAwarded: { type: Number, default: 0 }
 }, { timestamps: true });
 lessonProgressSchema.index({ userId: 1, courseId: 1, lessonIndex: 1 }, { unique: true });
 
